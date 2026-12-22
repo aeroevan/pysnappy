@@ -7,37 +7,86 @@ cdef extern from *:
     """
     #include <stdint.h>
     #include <stddef.h>
+    #include <string.h>
 
-    #if (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
-      #define PYSNAPPY_HW_CRC32C 1
-      #include <nmmintrin.h>
+    /* A platform with a hardware path defines PYSNAPPY_CRC32C_TARGET (the
+     * per-function attribute enabling the instructions, so that no global
+     * -march is needed), the U8/U32/U64 update steps and
+     * pysnappy_crc32c_detect(). Anything else uses the table loop. */
+
+    #if defined(__x86_64__) && defined(__GNUC__)
+
+    #include <nmmintrin.h>
+
+    #define PYSNAPPY_CRC32C_TARGET __attribute__((target("sse4.2")))
+    #define PYSNAPPY_CRC32C_U8(crc, v) crc = _mm_crc32_u8(crc, v)
+    #define PYSNAPPY_CRC32C_U32(crc, v) crc = _mm_crc32_u32(crc, v)
+    #define PYSNAPPY_CRC32C_U64(crc, v) crc = (uint32_t)_mm_crc32_u64(crc, v)
+
+    static int pysnappy_crc32c_detect(void) {
+        return __builtin_cpu_supports("sse4.2") ? 1 : 0;
+    }
+
+    #elif defined(__aarch64__) && defined(__AARCH64EL__) && defined(__GNUC__) && (defined(__linux__) || defined(__APPLE__))
+
+    /* GCC only accepts "+crc"; clang before 16 only accepts "crc". */
+    #if defined(__clang__)
+      #define PYSNAPPY_CRC32C_TARGET __attribute__((target("crc")))
+    #else
+      #define PYSNAPPY_CRC32C_TARGET __attribute__((target("+crc")))
     #endif
 
-    #if defined(PYSNAPPY_HW_CRC32C)
+    /* Inline asm rather than <arm_acle.h>: clang before 16 declares the
+     * __crc32c* intrinsics only when CRC is enabled for the whole file. */
+    #define PYSNAPPY_CRC32C_U8(crc, v) __asm__("crc32cb %w0, %w0, %w1" : "+r"(crc) : "r"(v))
+    #define PYSNAPPY_CRC32C_U32(crc, v) __asm__("crc32cw %w0, %w0, %w1" : "+r"(crc) : "r"(v))
+    #define PYSNAPPY_CRC32C_U64(crc, v) __asm__("crc32cx %w0, %w0, %x1" : "+r"(crc) : "r"(v))
 
-    __attribute__((target("sse4.2")))
+    #if defined(__APPLE__)
+    /* Every Apple arm64 CPU implements the CRC32 instructions. */
+    static int pysnappy_crc32c_detect(void) { return 1; }
+    #else
+    #include <sys/auxv.h>
+    #ifndef HWCAP_CRC32
+      #define HWCAP_CRC32 (1 << 7)
+    #endif
+    /* CRC32 is optional in ARMv8.0. */
+    static int pysnappy_crc32c_detect(void) {
+        return (getauxval(AT_HWCAP) & HWCAP_CRC32) ? 1 : 0;
+    }
+    #endif
+
+    #endif
+
+    #if defined(PYSNAPPY_CRC32C_TARGET)
+
+    PYSNAPPY_CRC32C_TARGET
     static uint32_t pysnappy_crc32c_hw(uint32_t crc,
                                        const unsigned char *data,
                                        size_t n) {
+        uint64_t v64;
+        uint32_t v32;
+
         crc = ~crc;
         while (n && ((uintptr_t)data & 7)) {
-            crc = _mm_crc32_u8(crc, *data);
+            PYSNAPPY_CRC32C_U8(crc, *data);
             data++;
             n--;
         }
         while (n >= 8) {
-            crc = (uint32_t)_mm_crc32_u64(
-                (uint64_t)crc, *(const uint64_t *)data);
+            memcpy(&v64, data, 8);
+            PYSNAPPY_CRC32C_U64(crc, v64);
             data += 8;
             n -= 8;
         }
         if (n >= 4) {
-            crc = _mm_crc32_u32(crc, *(const uint32_t *)data);
+            memcpy(&v32, data, 4);
+            PYSNAPPY_CRC32C_U32(crc, v32);
             data += 4;
             n -= 4;
         }
         while (n > 0) {
-            crc = _mm_crc32_u8(crc, *data);
+            PYSNAPPY_CRC32C_U8(crc, *data);
             data++;
             n--;
         }
@@ -47,7 +96,7 @@ cdef extern from *:
     static int pysnappy_crc32c_have_hw(void) {
         static int cached = -1;
         if (cached < 0) {
-            cached = __builtin_cpu_supports("sse4.2") ? 1 : 0;
+            cached = pysnappy_crc32c_detect();
         }
         return cached;
     }
@@ -181,3 +230,17 @@ cdef uint32_t masked_crc32c_buf(const char* data, size_t n) nogil:
     return <uint32_t>(
         (((crc >> 15) | (crc << 17)) + <uint32_t>0xa282ead8) & <uint32_t>0xffffffff
     )
+
+
+def _have_hw_crc32c():
+    """Whether masked_crc32c uses CRC32C instructions on this machine."""
+    return bool(pysnappy_crc32c_have_hw())
+
+
+def _masked_crc32c_table(bytes data):
+    """masked_crc32c computed with the table loop, whatever the CPU supports.
+
+    For tests that check the hardware path against the table.
+    """
+    cdef uint32_t crc = crc_finalize(crc_update(CRC_INIT, data, len(data)))
+    return <uint32_t>(((crc >> 15) | (crc << 17)) + <uint32_t>0xa282ead8)
