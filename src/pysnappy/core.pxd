@@ -21,5 +21,5 @@ cdef Py_ssize_t _compress_append(const char* src, size_t n, bytearray dst) excep
 cdef Py_ssize_t _uncompress_append(const char* src, size_t n, _Output dst, size_t max_len=*) except -1
 cdef size_t _raw_compress(const char* src, size_t n, char* dst, size_t cap) except? 0
 cdef void _raw_uncompress(const char* src, size_t n, char* dst, size_t cap) except *
-cdef size_t _max_compressed_len(size_t n) nogil
+cdef size_t _max_compressed_len(size_t n) noexcept nogil
 cdef Py_ssize_t _plausible_uncompressed_len(const char* src, size_t n) noexcept nogil

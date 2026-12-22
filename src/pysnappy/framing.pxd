@@ -40,18 +40,6 @@ cdef class HadoopCompressor:
 
     cpdef flush(self)
 
-cdef int _CHUNK_MAX = 65536
-cdef int _STREAM_TO_STREAM_BLOCK_SIZE = _CHUNK_MAX
-cdef bytes _STREAM_IDENTIFIER = b"sNaPpY"
-cdef int _COMPRESSED_CHUNK = 0x00
-cdef int _UNCOMPRESSED_CHUNK = 0x01
-cdef int _IDENTIFIER_CHUNK = 0xff
-cdef int _RESERVED_UNSKIPPABLE_LEFT = 0x02  # chunk ranges are [inclusive, exclusive)
-cdef int _RESERVED_UNSKIPPABLE_RIGHT = 0x80
-cdef int _RESERVED_SKIPPABLE_LEFT = 0x80
-cdef int _RESERVED_SKIPPABLE_RIGHT = 0xff
-
-cdef double _COMPRESSION_THRESHOLD = 0.125
 
 cdef class Decompressor:
     cdef bytearray _buf
