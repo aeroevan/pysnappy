@@ -27,7 +27,7 @@ byte-shape-compatible with python-snappy's encoder and slightly faster.
 Everything that takes `bytes` also takes any other C-contiguous bytes-like
 object (`bytearray`, `memoryview`, `array.array`, ...), read as raw bytes; the
 result is always `bytes`. Do not modify a mutable buffer from another thread
-while a call is using it, because the GIL is released during compression.
+while it is being compressed: the GIL is released, so the output could be corrupt.
 
 Corrupt or truncated data raises `pysnappy.SnappyError`, a subclass of
 `ValueError`.

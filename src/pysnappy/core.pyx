@@ -149,11 +149,19 @@ cpdef bytes compress(data, encoding="utf-8"):
 
 cpdef bytes uncompress(data):
     cdef Py_buffer view
-    PyObject_GetBuffer(data, &view, PyBUF_SIMPLE)
-    try:
-        return _uncompress_buf(<const char*>view.buf, <size_t>view.len)
-    finally:
-        PyBuffer_Release(&view)
+    cdef bytes buf
+    if isinstance(data, bytes):
+        buf = data
+    else:
+        # snappy_uncompress reads the length header again after checking it
+        # against the output size, so if another thread changed the input
+        # meanwhile it could write out of bounds. Work on a private copy.
+        PyObject_GetBuffer(data, &view, PyBUF_SIMPLE)
+        try:
+            buf = PyBytes_FromStringAndSize(<const char*>view.buf, view.len)
+        finally:
+            PyBuffer_Release(&view)
+    return _uncompress_buf(PyBytes_AsString(buf), <size_t>len(buf))
 
 
 cpdef bytes decompress(data):
