@@ -120,7 +120,8 @@ python-snappy is asserted in both directions for raw, framing2, and Hadoop.
 Bump `version` in `pyproject.toml`, refresh `uv.lock`, commit as
 `Release X.Y.Z`, then publish a GitHub release tagged `vX.Y.Z`. That triggers
 `.github/workflows/release.yml`, which builds Snappy 1.2.2 statically from
-source inside cibuildwheel for linux/macOS x86_64+arm64 and publishes to PyPI
+source (with clang, because GCC's build decodes much more slowly) inside
+cibuildwheel for linux/macOS x86_64+arm64 and publishes to PyPI
 via trusted publishing. The tag must match `version` or the run fails. Running
 the workflow manually (`workflow_dispatch`) builds and tests everything without
 publishing. Changing the vendored Snappy version means editing `SNAPPY_VERSION`
