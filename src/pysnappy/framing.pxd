@@ -1,4 +1,6 @@
 from cpython cimport bool
+from pysnappy.core cimport _Output
+
 cdef class RawDecompressor:
     cpdef bytes decompress(self, data)
     cpdef flush(self)
@@ -16,9 +18,11 @@ cdef class HadoopDecompressor:
 
     cpdef bytes decompress(self, data)
 
-    cdef bint _decompress_block(self, bytearray output) except -1
+    cdef Py_ssize_t _expected_output(self) noexcept
 
-    cdef bint _decompress_subblock(self, bytearray output) except -1
+    cdef bint _decompress_block(self, _Output output) except -1
+
+    cdef bint _decompress_subblock(self, _Output output) except -1
 
     cpdef flush(self)
 

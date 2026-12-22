@@ -16,6 +16,7 @@ from libc.string cimport memcpy
 from pysnappy.crc32c cimport masked_crc32c_buf
 from cpython.bytes cimport PyBytes_FromStringAndSize
 from pysnappy.core cimport (
+    _Output,
     uncompress as _uncompress,
     _append_object,
     _compress_object,
@@ -23,6 +24,7 @@ from pysnappy.core cimport (
     _uncompress_append,
     _raw_compress,
     _max_compressed_len,
+    _plausible_uncompressed_len,
 )
 
 from pysnappy._errors import SnappyError
@@ -33,6 +35,13 @@ cdef inline void _write_be32(unsigned char* dst, unsigned int val) nogil:
     dst[1] = <unsigned char>((val >> 16) & 0xff)
     dst[2] = <unsigned char>((val >> 8) & 0xff)
     dst[3] = <unsigned char>(val & 0xff)
+
+
+cdef inline int _read_be32(const unsigned char* src) noexcept nogil:
+    return <int>(
+        (<uint32_t>src[0] << 24) | (<uint32_t>src[1] << 16)
+        | (<uint32_t>src[2] << 8) | <uint32_t>src[3]
+    )
 
 
 cdef int _CHUNK_MAX = 65536
@@ -72,8 +81,9 @@ cdef class HadoopDecompressor:
         self._subblock_size = -1
 
     cpdef bytes decompress(self, data):
-        cdef bytearray output = bytearray()
+        cdef _Output output = _Output()
         _append_object(self._buf, data)
+        output.expected = self._expected_output()
         try:
             while self._decompress_block(output):
                 pass
@@ -81,9 +91,48 @@ cdef class HadoopDecompressor:
             if self._buf_pos > 0:
                 del self._buf[:self._buf_pos]
                 self._buf_pos = 0
-        return bytes(output)
+        return output.finish()
 
-    cdef bint _decompress_block(self, bytearray output) except -1:
+    cdef Py_ssize_t _expected_output(self) noexcept:
+        """Total size of the complete subblocks in the buffer. Stops at anything
+        malformed, which decoding will then report."""
+        cdef const unsigned char* p = (
+            <const unsigned char*>PyByteArray_AS_STRING(self._buf) + self._buf_pos)
+        cdef Py_ssize_t left = PyByteArray_GET_SIZE(self._buf) - self._buf_pos
+        cdef Py_ssize_t block_left = -1
+        cdef Py_ssize_t subblock = self._subblock_size
+        cdef Py_ssize_t length
+        cdef Py_ssize_t total = 0
+        if self._block_size >= 0:
+            block_left = self._block_size - self._block_read
+        while True:
+            if block_left <= 0:
+                if left < 4:
+                    return total
+                block_left = _read_be32(p)
+                if block_left < 0:
+                    return total
+                p += 4
+                left -= 4
+                continue
+            if subblock < 0:
+                if left < 4:
+                    return total
+                subblock = _read_be32(p)
+                p += 4
+                left -= 4
+            if subblock < 0 or left < subblock:
+                return total
+            length = _plausible_uncompressed_len(<const char*>p, <size_t>subblock)
+            if length < 0 or length > block_left:
+                return total
+            total += length
+            block_left -= length
+            p += subblock
+            left -= subblock
+            subblock = -1
+
+    cdef bint _decompress_block(self, _Output output) except -1:
         """Decompress what we can of one block into `output`. Returns True if
         a full block was consumed (so the caller should loop again)."""
         if self._block_size < 0:
@@ -101,7 +150,7 @@ cdef class HadoopDecompressor:
         self._block_size = -1
         return True
 
-    cdef bint _decompress_subblock(self, bytearray output) except -1:
+    cdef bint _decompress_subblock(self, _Output output) except -1:
         cdef Py_ssize_t available = PyByteArray_GET_SIZE(self._buf) - self._buf_pos
         cdef Py_ssize_t added
         if self._subblock_size < 0:
@@ -209,6 +258,33 @@ cdef class HadoopCompressor:
         return b""
 
 
+cdef Py_ssize_t _expected_framing2_output(
+    const unsigned char* p, Py_ssize_t left
+) noexcept nogil:
+    """Total size of the complete data chunks in `p`. Stops at anything
+    malformed, which decoding will then report."""
+    cdef Py_ssize_t size
+    cdef Py_ssize_t length
+    cdef Py_ssize_t total = 0
+    while left >= 4:
+        size = p[1] | (<Py_ssize_t>p[2] << 8) | (<Py_ssize_t>p[3] << 16)
+        if left < 4 + size:
+            break
+        if p[0] == _COMPRESSED_CHUNK or p[0] == _UNCOMPRESSED_CHUNK:
+            if size < 4:
+                break
+            length = size - 4
+            if p[0] == _COMPRESSED_CHUNK:
+                length = _plausible_uncompressed_len(
+                    <const char*>p + 8, <size_t>length)
+            if length < 0 or length > _CHUNK_MAX:
+                break
+            total += length
+        p += 4 + size
+        left -= 4 + size
+    return total
+
+
 cdef class Decompressor:
 
     def __cinit__(self):
@@ -216,7 +292,7 @@ cdef class Decompressor:
         self._header_found = False
 
     cpdef bytes decompress(self, data):
-        cdef bytearray output = bytearray()
+        cdef _Output output = _Output()
         cdef bytearray buf = self._buf
         cdef Py_ssize_t pos = 0
         cdef Py_ssize_t buf_len
@@ -226,16 +302,17 @@ cdef class Decompressor:
         cdef Py_ssize_t data_start
         cdef Py_ssize_t data_len
         cdef uint32_t stream_crc
-        cdef Py_ssize_t out_size_before
         cdef Py_ssize_t added
         cdef char* buf_ptr
         cdef char* out_ptr
         _append_object(buf, data)
         buf_len = PyByteArray_GET_SIZE(buf)
+        output.expected = _expected_framing2_output(
+            <const unsigned char*>PyByteArray_AS_STRING(buf), buf_len)
         try:
             while True:
                 if buf_len - pos < 4:
-                    return bytes(output)
+                    return output.finish()
                 header = unpack_from("<L", buf, pos)[0]
                 size = <int>(header >> 8)
                 chunk_type = header & 0xff
@@ -254,7 +331,7 @@ cdef class Decompressor:
                     if chunk_type == _UNCOMPRESSED_CHUNK and size - 4 > _CHUNK_MAX:
                         raise SnappyError("Uncompressed chunk too large")
                 if buf_len - pos < 4 + size:
-                    return bytes(output)
+                    return output.finish()
                 data_start = pos + 4
                 if chunk_type == _IDENTIFIER_CHUNK:
                     if bytes(buf[data_start:data_start + size]) != _STREAM_IDENTIFIER:
@@ -273,27 +350,17 @@ cdef class Decompressor:
                 data_len = size - 4
                 buf_ptr = PyByteArray_AS_STRING(buf) + data_start
                 if chunk_type == _COMPRESSED_CHUNK:
-                    out_size_before = PyByteArray_GET_SIZE(output)
                     added = _uncompress_append(
                         buf_ptr, <size_t>data_len, output, <size_t>_CHUNK_MAX)
-                    out_ptr = PyByteArray_AS_STRING(output) + out_size_before
+                    # The chunk just appended; reserving nothing does not move it.
+                    out_ptr = output.reserve(0) - added
                     if masked_crc32c_buf(out_ptr, <size_t>added) != stream_crc:
                         raise SnappyError("crc mismatch")
                 else:
                     if masked_crc32c_buf(buf_ptr, <size_t>data_len) != stream_crc:
                         raise SnappyError("crc mismatch")
-                    out_size_before = PyByteArray_GET_SIZE(output)
-                    if PyByteArray_Resize(
-                        output, out_size_before + data_len
-                    ) != 0:
-                        raise MemoryError()
-                    out_ptr = PyByteArray_AS_STRING(output) + out_size_before
-                    # buf_ptr may have been invalidated by the resize above
-                    # if output and buf are the same object (they aren't), but
-                    # in general re-fetch after a resize on a *different*
-                    # bytearray is unnecessary. Use the pointer we already
-                    # computed since `buf` was not resized.
-                    memcpy(out_ptr, buf_ptr, <size_t>data_len)
+                    memcpy(output.reserve(data_len), buf_ptr, <size_t>data_len)
+                    output.size += data_len
                 pos = data_start + data_len
         finally:
             if pos > 0:
