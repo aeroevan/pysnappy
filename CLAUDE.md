@@ -114,5 +114,8 @@ Bump `version` in `pyproject.toml`, refresh `uv.lock`, commit as
 `Release X.Y.Z`, then publish a GitHub release tagged `vX.Y.Z`. That triggers
 `.github/workflows/release.yml`, which builds Snappy 1.2.2 statically from
 source inside cibuildwheel for linux/macOS x86_64+arm64 and publishes to PyPI
-via trusted publishing. Changing the vendored Snappy version means editing the
-pinned URL in both `CIBW_BEFORE_ALL_LINUX` and `CIBW_BEFORE_ALL_MACOS`.
+via trusted publishing. The tag must match `version` or the run fails. Running
+the workflow manually (`workflow_dispatch`) builds and tests everything without
+publishing. Changing the vendored Snappy version means editing `SNAPPY_VERSION`
+and `SNAPPY_SHA256` at the top of the workflow. New Python versions must be added
+to `CIBW_BUILD` there and to the matrix in `ci.yml`.

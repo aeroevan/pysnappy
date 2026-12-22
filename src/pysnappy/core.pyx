@@ -78,13 +78,18 @@ cdef Py_ssize_t _compress_append(
 
 
 cdef Py_ssize_t _uncompress_append(
-    const char* src, size_t n, bytearray dst
+    const char* src, size_t n, bytearray dst, size_t max_len=0
 ) except -1:
-    """Snappy-uncompress `src` and append to `dst`. Returns bytes appended."""
+    """Snappy-uncompress `src` and append to `dst`. Returns bytes appended.
+
+    A nonzero `max_len` rejects data declaring a larger uncompressed size,
+    before anything is allocated for it."""
     cdef size_t cap
     cdef snappy_status status = snappy_uncompressed_length(src, n, &cap)
     if status != 0:
         raise Exception("Could not determine uncompressed length")
+    if max_len and cap > max_len:
+        raise Exception("Uncompressed chunk too large")
     cdef Py_ssize_t old_size = PyByteArray_GET_SIZE(dst)
     if PyByteArray_Resize(dst, old_size + <Py_ssize_t>cap) != 0:
         raise MemoryError()
@@ -141,3 +146,5 @@ cpdef void stream_decompress(fh_in, fh_out, framing, int bs=65536):
             break
         if buf:
             fh_out.write(buf)
+    # Raises if the input ended partway through a chunk or block.
+    decompressor.flush()
