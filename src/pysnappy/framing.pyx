@@ -1,5 +1,10 @@
 # cython: profile=False
 from struct import pack, unpack_from
+from cpython.buffer cimport (
+    PyBUF_SIMPLE,
+    PyBuffer_Release,
+    PyObject_GetBuffer,
+)
 from cpython.bytearray cimport (
     PyByteArray_AS_STRING,
     PyByteArray_GET_SIZE,
@@ -11,13 +16,16 @@ from libc.string cimport memcpy
 from pysnappy.crc32c cimport masked_crc32c_buf
 from cpython.bytes cimport PyBytes_FromStringAndSize
 from pysnappy.core cimport (
-    compress as _compress,
     uncompress as _uncompress,
+    _append_object,
+    _compress_object,
     _compress_append,
     _uncompress_append,
     _raw_compress,
     _max_compressed_len,
 )
+
+from pysnappy._errors import SnappyError
 
 
 cdef inline void _write_be32(unsigned char* dst, unsigned int val) nogil:
@@ -41,15 +49,15 @@ cdef double _COMPRESSION_THRESHOLD = 0.125
 
 
 cdef class RawDecompressor:
-    cpdef bytes decompress(self, bytes data):
+    cpdef bytes decompress(self, data):
         return _uncompress(data)
     cpdef flush(self):
         return b""
 
 
 cdef class RawCompressor:
-    cpdef bytes compress(self, bytes data):
-        return _compress(data)
+    cpdef bytes compress(self, data):
+        return _compress_object(data)
     cpdef flush(self):
         return b""
 
@@ -63,9 +71,9 @@ cdef class HadoopDecompressor:
         self._block_read = 0
         self._subblock_size = -1
 
-    cpdef bytes decompress(self, bytes data):
+    cpdef bytes decompress(self, data):
         cdef bytearray output = bytearray()
-        self._buf.extend(data)
+        _append_object(self._buf, data)
         try:
             while self._decompress_block(output):
                 pass
@@ -83,7 +91,7 @@ cdef class HadoopDecompressor:
                 return False
             self._block_size = unpack_from(">i", self._buf, self._buf_pos)[0]
             if self._block_size < 0:
-                raise Exception("Invalid block size")
+                raise SnappyError("Invalid block size")
             self._buf_pos += 4
         while self._block_read < self._block_size:
             if not self._decompress_subblock(output):
@@ -101,7 +109,7 @@ cdef class HadoopDecompressor:
                 return False
             self._subblock_size = unpack_from(">i", self._buf, self._buf_pos)[0]
             if self._subblock_size < 0:
-                raise Exception("Invalid subblock size")
+                raise SnappyError("Invalid subblock size")
             self._buf_pos += 4
             available -= 4
         if available < self._subblock_size:
@@ -110,6 +118,9 @@ cdef class HadoopDecompressor:
             PyByteArray_AS_STRING(self._buf) + self._buf_pos,
             <size_t>self._subblock_size,
             output,
+            # Never 0 (unlimited): _decompress_block only gets here while the
+            # block is short of its declared size.
+            <size_t>(self._block_size - self._block_read),
         )
         self._buf_pos += self._subblock_size
         self._block_read += <int>added
@@ -120,22 +131,46 @@ cdef class HadoopDecompressor:
         # An open block means more subblocks were promised, even if every byte
         # received so far has been consumed.
         if self._block_size >= 0 or PyByteArray_GET_SIZE(self._buf) - self._buf_pos > 0:
-            raise Exception("Chunk truncated")
+            raise SnappyError("Chunk truncated")
         return b""
 
 
 cdef class HadoopCompressor:
     def __cinit__(self, buffer_size=131072, single_subblock=False):
+        if buffer_size < 1:
+            raise ValueError("buffer_size must be >= 1")
         self._buffer_size = buffer_size
         self._single_subblock = bool(single_subblock)
         self._buf = bytearray()
 
-    cpdef bytes add_chunk(self, bytes data):
-        cdef Py_ssize_t n = len(data)
+    cdef bytes _add_single_subblock(self, data):
+        """Fast path: one (block, subblock) pair per call, compressed in a
+        single snappy_compress call directly into a pre-sized bytes."""
+        cdef Py_buffer view
+        cdef Py_ssize_t n
         cdef bytes result
         cdef unsigned char* p
         cdef size_t cap
         cdef size_t compressed_size
+        PyObject_GetBuffer(data, &view, PyBUF_SIMPLE)
+        try:
+            n = view.len
+            if n == 0:
+                return b""
+            cap = _max_compressed_len(<size_t>n) + 8
+            result = PyBytes_FromStringAndSize(NULL, <Py_ssize_t>cap)
+            p = <unsigned char*>PyBytes_AsString(result)
+            _write_be32(p, <unsigned int>n)
+            compressed_size = _raw_compress(
+                <const char*>view.buf, <size_t>n,
+                <char*>(p + 8), cap - 8,
+            )
+            _write_be32(p + 4, <unsigned int>compressed_size)
+            return result[:8 + <Py_ssize_t>compressed_size]
+        finally:
+            PyBuffer_Release(&view)
+
+    cpdef bytes add_chunk(self, data):
         cdef bytearray output
         cdef Py_ssize_t pos = 0
         cdef Py_ssize_t total
@@ -145,25 +180,12 @@ cdef class HadoopCompressor:
         cdef char* buf_ptr
 
         if self._single_subblock:
-            # Fast path: one (block, subblock) pair per call, compressed in a
-            # single snappy_compress call directly into a pre-sized bytes.
-            if n == 0:
-                return b""
-            cap = _max_compressed_len(<size_t>n) + 8
-            result = PyBytes_FromStringAndSize(NULL, <Py_ssize_t>cap)
-            p = <unsigned char*>PyBytes_AsString(result)
-            _write_be32(p, <unsigned int>n)
-            compressed_size = _raw_compress(
-                PyBytes_AsString(data), <size_t>n,
-                <char*>(p + 8), cap - 8,
-            )
-            _write_be32(p + 4, <unsigned int>compressed_size)
-            return result[:8 + <Py_ssize_t>compressed_size]
+            return self._add_single_subblock(data)
 
         # Default path: respect buffer_size, may emit multiple (block, subblock)
         # pairs per call. Useful when the consumer expects bounded subblocks.
         output = bytearray()
-        self._buf.extend(data)
+        _append_object(self._buf, data)
         total = PyByteArray_GET_SIZE(self._buf)
         while pos < total:
             chunk_size = self._buffer_size if (total - pos) > self._buffer_size else (total - pos)
@@ -178,12 +200,12 @@ cdef class HadoopCompressor:
             del self._buf[:pos]
         return bytes(output)
 
-    cpdef bytes compress(self, bytes data):
+    cpdef bytes compress(self, data):
         return self.add_chunk(data)
 
     cpdef flush(self):
         if PyByteArray_GET_SIZE(self._buf) > 0:
-            raise Exception("Chunk truncated")
+            raise SnappyError("Chunk truncated")
         return b""
 
 
@@ -193,7 +215,7 @@ cdef class Decompressor:
         self._buf = bytearray()
         self._header_found = False
 
-    cpdef bytes decompress(self, bytes data):
+    cpdef bytes decompress(self, data):
         cdef bytearray output = bytearray()
         cdef bytearray buf = self._buf
         cdef Py_ssize_t pos = 0
@@ -208,7 +230,7 @@ cdef class Decompressor:
         cdef Py_ssize_t added
         cdef char* buf_ptr
         cdef char* out_ptr
-        buf.extend(data)
+        _append_object(buf, data)
         buf_len = PyByteArray_GET_SIZE(buf)
         try:
             while True:
@@ -219,24 +241,24 @@ cdef class Decompressor:
                 chunk_type = header & 0xff
                 if not self._header_found:
                     if chunk_type != _IDENTIFIER_CHUNK or size != len(_STREAM_IDENTIFIER):
-                        raise Exception("Stream missing snappy identifier")
+                        raise SnappyError("Stream missing snappy identifier")
                     self._header_found = True
                 if _RESERVED_UNSKIPPABLE_LEFT <= chunk_type < _RESERVED_UNSKIPPABLE_RIGHT:
-                    raise Exception(
+                    raise SnappyError(
                         "Stream received unskippable but unknown chunk: " + str(chunk_type)
                     )
                 if chunk_type == _COMPRESSED_CHUNK or chunk_type == _UNCOMPRESSED_CHUNK:
                     # The payload always starts with a 4-byte CRC.
                     if size < 4:
-                        raise Exception("Chunk too small")
+                        raise SnappyError("Chunk too small")
                     if chunk_type == _UNCOMPRESSED_CHUNK and size - 4 > _CHUNK_MAX:
-                        raise Exception("Uncompressed chunk too large")
+                        raise SnappyError("Uncompressed chunk too large")
                 if buf_len - pos < 4 + size:
                     return bytes(output)
                 data_start = pos + 4
                 if chunk_type == _IDENTIFIER_CHUNK:
                     if bytes(buf[data_start:data_start + size]) != _STREAM_IDENTIFIER:
-                        raise Exception("Stream has invalid snappy identifier")
+                        raise SnappyError("Stream has invalid snappy identifier")
                     pos = data_start + size
                     continue
                 if _RESERVED_SKIPPABLE_LEFT <= chunk_type < _RESERVED_SKIPPABLE_RIGHT:
@@ -256,10 +278,10 @@ cdef class Decompressor:
                         buf_ptr, <size_t>data_len, output, <size_t>_CHUNK_MAX)
                     out_ptr = PyByteArray_AS_STRING(output) + out_size_before
                     if masked_crc32c_buf(out_ptr, <size_t>added) != stream_crc:
-                        raise Exception("crc mismatch")
+                        raise SnappyError("crc mismatch")
                 else:
                     if masked_crc32c_buf(buf_ptr, <size_t>data_len) != stream_crc:
-                        raise Exception("crc mismatch")
+                        raise SnappyError("crc mismatch")
                     out_size_before = PyByteArray_GET_SIZE(output)
                     if PyByteArray_Resize(
                         output, out_size_before + data_len
@@ -279,7 +301,7 @@ cdef class Decompressor:
 
     cpdef flush(self):
         if PyByteArray_GET_SIZE(self._buf) > 0:
-            raise Exception("Chunk truncated")
+            raise SnappyError("Chunk truncated")
         return b""
 
 
@@ -288,17 +310,24 @@ cdef class Compressor:
     def __cinit__(self):
         self._header_chunk_written = False
 
-    cpdef bytes add_chunk(self, bytes data, compress=None):
+    cpdef bytes add_chunk(self, data, compress=None):
+        cdef Py_buffer view
+        PyObject_GetBuffer(data, &view, PyBUF_SIMPLE)
+        try:
+            return self._add_buf(<const char*>view.buf, view.len, compress)
+        finally:
+            PyBuffer_Release(&view)
+
+    cdef bytes _add_buf(self, const char* src, Py_ssize_t n, compress):
+        """Frame `n` bytes at `src`, which the caller keeps alive."""
         cdef bytearray out = bytearray()
         cdef Py_ssize_t i = 0
-        cdef Py_ssize_t n = len(data)
         cdef Py_ssize_t chunk_len
         cdef uint32_t crc
         cdef Py_ssize_t header_pos
         cdef Py_ssize_t chunk_data_pos
         cdef Py_ssize_t actual_len
         cdef long chunk_type
-        cdef const char* src = PyBytes_AsString(data)
 
         if not self._header_chunk_written:
             self._header_chunk_written = True
@@ -354,7 +383,7 @@ cdef class Compressor:
             i += chunk_len
         return bytes(out)
 
-    cpdef bytes compress(self, bytes data):
+    cpdef bytes compress(self, data):
         return self.add_chunk(data)
 
     cpdef flush(self, mode=None):

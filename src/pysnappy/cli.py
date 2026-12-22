@@ -5,6 +5,17 @@ import sys
 from pysnappy.core import stream_compress, stream_decompress
 
 
+def _bytesize(value):
+    try:
+        size = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}")
+    # The streaming helpers take a C int.
+    if not 1 <= size <= 2**31 - 1:
+        raise argparse.ArgumentTypeError("must be between 1 and 2147483647")
+    return size
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="pysnappy",
                                      description="pysnappy driver")
@@ -12,7 +23,7 @@ def main(argv=None):
                         help="Input file (default: stdin)")
     parser.add_argument("-b", "--bytesize",
                         help="Block size for streaming reads",
-                        type=int, default=65536)
+                        type=_bytesize, default=65536)
     parser.add_argument("-o", "--output",
                         help="Output file (default: stdout)")
     group = parser.add_mutually_exclusive_group()
