@@ -30,7 +30,7 @@ from pysnappy.core cimport (
 from pysnappy._errors import SnappyError
 
 
-cdef inline void _write_be32(unsigned char* dst, unsigned int val) nogil:
+cdef inline void _write_be32(unsigned char* dst, unsigned int val) noexcept nogil:
     dst[0] = <unsigned char>((val >> 24) & 0xff)
     dst[1] = <unsigned char>((val >> 16) & 0xff)
     dst[2] = <unsigned char>((val >> 8) & 0xff)
@@ -50,7 +50,7 @@ cdef bytes _STREAM_IDENTIFIER = b"sNaPpY"
 cdef int _COMPRESSED_CHUNK = 0x00
 cdef int _UNCOMPRESSED_CHUNK = 0x01
 cdef int _IDENTIFIER_CHUNK = 0xff
-cdef int _RESERVED_UNSKIPPABLE_LEFT = 0x02
+cdef int _RESERVED_UNSKIPPABLE_LEFT = 0x02  # chunk ranges are [inclusive, exclusive)
 cdef int _RESERVED_UNSKIPPABLE_RIGHT = 0x80
 cdef int _RESERVED_SKIPPABLE_LEFT = 0x80
 cdef int _RESERVED_SKIPPABLE_RIGHT = 0xff

@@ -79,9 +79,9 @@ ripples across both modules.
 
 The `.pxd` files are the source of truth for `cdef class` attributes and for
 `cdef`/`cpdef` signatures. A signature or attribute edited in a `.pyx` without
-the matching `.pxd` edit fails at cythonize time. Note that the framing format
-constants are *declared* in `framing.pxd` and *defined again* in `framing.pyx`
-— both copies must be changed together.
+the matching `.pxd` edit fails at cythonize time. The framing format constants
+live only in `framing.pyx`. `nogil` functions that cannot raise are marked
+`noexcept`; without it Cython adds an exception check after every call.
 
 ## Performance idioms to preserve
 

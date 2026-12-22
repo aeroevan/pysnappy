@@ -190,7 +190,7 @@ cdef uint32_t _MASK = 0xFFFFFFFFL
 
 @cython.wraparound(False)
 @cython.boundscheck(False)
-cdef inline uint32_t crc_update(uint32_t crc, char *data, size_t n) nogil:
+cdef inline uint32_t crc_update(uint32_t crc, char *data, size_t n) noexcept nogil:
     cdef char b
     cdef int table_index
     cdef size_t i
@@ -205,13 +205,13 @@ cdef inline uint32_t crc_update(uint32_t crc, char *data, size_t n) nogil:
 
 @cython.wraparound(False)
 @cython.boundscheck(False)
-cdef inline uint32_t crc_finalize(uint32_t crc) nogil:
+cdef inline uint32_t crc_finalize(uint32_t crc) noexcept nogil:
     return crc & _MASK
 
 
 @cython.wraparound(False)
 @cython.boundscheck(False)
-cdef inline uint32_t crc32c(char *data, size_t n) nogil:
+cdef inline uint32_t crc32c(char *data, size_t n) noexcept nogil:
     if pysnappy_crc32c_have_hw():
         return pysnappy_crc32c_hw(0, <const unsigned char*>data, n)
     return crc_finalize(crc_update(CRC_INIT, data, n))
@@ -225,7 +225,7 @@ cpdef uint32_t masked_crc32c(bytes data):
 
 @cython.wraparound(False)
 @cython.boundscheck(False)
-cdef uint32_t masked_crc32c_buf(const char* data, size_t n) nogil:
+cdef uint32_t masked_crc32c_buf(const char* data, size_t n) noexcept nogil:
     cdef uint32_t crc = crc32c(<char*>data, n)
     return <uint32_t>(
         (((crc >> 15) | (crc << 17)) + <uint32_t>0xa282ead8) & <uint32_t>0xffffffff

@@ -120,7 +120,7 @@ cdef void _raw_uncompress(
         raise SnappyError("Could not uncompress")
 
 
-cdef size_t _max_compressed_len(size_t n) nogil:
+cdef size_t _max_compressed_len(size_t n) noexcept nogil:
     return snappy_max_compressed_length(n)
 
 
