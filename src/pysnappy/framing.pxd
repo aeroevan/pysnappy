@@ -1,10 +1,10 @@
 from cpython cimport bool
 cdef class RawDecompressor:
-    cpdef bytes decompress(self, bytes)
+    cpdef bytes decompress(self, data)
     cpdef flush(self)
 
 cdef class RawCompressor:
-    cpdef bytes compress(self, bytes)
+    cpdef bytes compress(self, data)
     cpdef flush(self)
 
 cdef class HadoopDecompressor:
@@ -14,7 +14,7 @@ cdef class HadoopDecompressor:
     cdef int _block_read
     cdef int _subblock_size
 
-    cpdef bytes decompress(self, bytes)
+    cpdef bytes decompress(self, data)
 
     cdef bint _decompress_block(self, bytearray output) except -1
 
@@ -28,9 +28,11 @@ cdef class HadoopCompressor:
     cdef bint _single_subblock
     cdef bytearray _buf
 
-    cpdef bytes add_chunk(self, bytes)
+    cdef bytes _add_single_subblock(self, data)
 
-    cpdef bytes compress(self, bytes)
+    cpdef bytes add_chunk(self, data)
+
+    cpdef bytes compress(self, data)
 
     cpdef flush(self)
 
@@ -51,15 +53,17 @@ cdef class Decompressor:
     cdef bytearray _buf
     cdef bint _header_found
 
-    cpdef bytes decompress(self, bytes)
+    cpdef bytes decompress(self, data)
 
     cpdef flush(self)
 
 cdef class Compressor:
     cdef bint _header_chunk_written
 
-    cpdef bytes add_chunk(self, bytes, compress=?)
+    cdef bytes _add_buf(self, const char* src, Py_ssize_t n, compress)
 
-    cpdef bytes compress(self, bytes)
+    cpdef bytes add_chunk(self, data, compress=?)
+
+    cpdef bytes compress(self, data)
 
     cpdef flush(self, mode=?)

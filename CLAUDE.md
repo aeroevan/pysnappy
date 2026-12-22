@@ -43,7 +43,8 @@ than a failure.
 and no automatic `.pyx` globbing: each module has an explicit
 `add_custom_command` that shells out to `python -m cython`, followed by
 `python_add_library(...)`. **Adding a new `.pyx` means adding both blocks plus
-the module name to the final `install(TARGETS ...)`.**
+the module name to the final `install(TARGETS ...)`.** Each block's `DEPENDS`
+must list every `.pxd` the module cimports, or edits to it won't trigger a rebuild.
 
 Only `core` links Snappy (`target_link_libraries(core PRIVATE Snappy::snappy)`)
 and only `core` needs `LINKER_LANGUAGE CXX` — libsnappy is C++, reached through
@@ -57,8 +58,12 @@ the C shim declared in `snappy.pxd`.
 - `framing.pyx` — the four stream codecs: `Compressor`/`Decompressor`
   (framing2) and `HadoopCompressor`/`HadoopDecompressor`, plus trivial
   `RawCompressor`/`RawDecompressor`.
-- `__init__.py` re-exports only `compress`/`decompress`/`uncompress`; framing
-  classes are imported from `pysnappy.framing` directly.
+- `__init__.py` re-exports only `compress`/`decompress`/`uncompress` and
+  `SnappyError` (a `ValueError`, defined in `_errors.py`); framing classes are
+  imported from `pysnappy.framing` directly. Keep `__all__` complete: type
+  checkers treat anything else as private.
+- `core.pyi`, `framing.pyi`, `crc32c.pyi` — hand-written stubs. `test_typing.py`
+  fails if names, parameters or defaults differ from the compiled modules.
 - `cli.py` is a driver for `stream_compress`/`stream_decompress`, exposed as the
   `pysnappy` console script via `[project.scripts]`. It reads stdin and writes
   stdout unless `-f`/`-o` are given, and decompresses unless `-c` is passed.
@@ -93,18 +98,20 @@ improvements"); the awkward-looking patterns are load-bearing:
 - Incremental decoders keep leftover input in `self._buf` with a separate
   `_buf_pos` cursor, and trim consumed bytes once in a `finally` — they do not
   `del` from the front of the buffer per chunk.
-- `crc32c.pyx` embeds a C block with an SSE4.2 `_mm_crc32_*` path selected at
-  runtime via `__builtin_cpu_supports`, falling back to the table loop. Keep
-  both paths in agreement.
+- `crc32c.pyx` embeds a C block with hardware paths for x86_64 (SSE4.2) and
+  arm64 Linux/macOS, selected at runtime, falling back to the table loop. Keep
+  all paths in agreement.
+- Inputs are any C-contiguous buffer, and the export is held while the raw
+  pointer is in use. `uncompress` copies anything but `bytes` because libsnappy
+  re-reads the length header, so a concurrent write could overflow the output.
 - `HadoopCompressor.add_chunk` has two distinct code paths (buffered
   multi-subblock, and the `single_subblock` fast path that compresses straight
   into a pre-sized `bytes`); both are covered by tests and both must round-trip.
 
 ## Tests
 
-`tests/test_pysnappy.py` is entirely round-trip based against
-`tests/iris.csv` — there are no golden compressed fixtures (they were removed
-deliberately). Multi-buffer cases use `iris.csv * 256` to exceed the 131072-byte
+`tests/test_pysnappy.py` is mostly round-trip based against `tests/iris.csv` —
+there are no golden compressed fixtures (they were removed deliberately). Multi-buffer cases use `iris.csv * 256` to exceed the 131072-byte
 Hadoop buffer and the 65536-byte framing2 chunk max. Cross-compatibility with
 python-snappy is asserted in both directions for raw, framing2, and Hadoop.
 

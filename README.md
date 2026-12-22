@@ -21,3 +21,13 @@ For the encoder, pysnappy splits input into blocks of at most
 `single_subblock=True` to the `HadoopCompressor` constructor to emit one
 block (with one subblock) per call regardless of input size, which is
 byte-shape-compatible with python-snappy's encoder and slightly faster.
+
+## Input types and errors
+
+Everything that takes `bytes` also takes any other C-contiguous bytes-like
+object (`bytearray`, `memoryview`, `array.array`, ...), read as raw bytes; the
+result is always `bytes`. Do not modify a mutable buffer from another thread
+while it is being compressed: the GIL is released, so the output could be corrupt.
+
+Corrupt or truncated data raises `pysnappy.SnappyError`, a subclass of
+`ValueError`.
