@@ -16,8 +16,8 @@ multi-subblock blocks when an input exceeds the configured buffer size.
   the first subblock and stashes the rest in an internal buffer that is
   never surfaced. Data loss with no error.
 
-For the encoder, pysnappy emits multi-subblock blocks by default
-(respecting the `buffer_size` argument). Pass `single_subblock=True` to
-the `HadoopCompressor` constructor to emit one subblock per call, which
-is byte-shape-compatible with python-snappy's encoder and slightly
-faster.
+For the encoder, pysnappy splits input into blocks of at most
+`buffer_size` bytes by default, each holding a single subblock. Pass
+`single_subblock=True` to the `HadoopCompressor` constructor to emit one
+block (with one subblock) per call regardless of input size, which is
+byte-shape-compatible with python-snappy's encoder and slightly faster.

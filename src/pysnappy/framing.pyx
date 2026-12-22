@@ -79,9 +79,11 @@ cdef class HadoopDecompressor:
         """Decompress what we can of one block into `output`. Returns True if
         a full block was consumed (so the caller should loop again)."""
         if self._block_size < 0:
-            if PyByteArray_GET_SIZE(self._buf) - self._buf_pos <= 4:
+            if PyByteArray_GET_SIZE(self._buf) - self._buf_pos < 4:
                 return False
             self._block_size = unpack_from(">i", self._buf, self._buf_pos)[0]
+            if self._block_size < 0:
+                raise Exception("Invalid block size")
             self._buf_pos += 4
         while self._block_read < self._block_size:
             if not self._decompress_subblock(output):
@@ -98,6 +100,8 @@ cdef class HadoopDecompressor:
             if available <= 4:
                 return False
             self._subblock_size = unpack_from(">i", self._buf, self._buf_pos)[0]
+            if self._subblock_size < 0:
+                raise Exception("Invalid subblock size")
             self._buf_pos += 4
             available -= 4
         if available < self._subblock_size:
@@ -113,7 +117,9 @@ cdef class HadoopDecompressor:
         return True
 
     cpdef flush(self):
-        if PyByteArray_GET_SIZE(self._buf) - self._buf_pos > 0:
+        # An open block means more subblocks were promised, even if every byte
+        # received so far has been consumed.
+        if self._block_size >= 0 or PyByteArray_GET_SIZE(self._buf) - self._buf_pos > 0:
             raise Exception("Chunk truncated")
         return b""
 
@@ -219,6 +225,12 @@ cdef class Decompressor:
                     raise Exception(
                         "Stream received unskippable but unknown chunk: " + str(chunk_type)
                     )
+                if chunk_type == _COMPRESSED_CHUNK or chunk_type == _UNCOMPRESSED_CHUNK:
+                    # The payload always starts with a 4-byte CRC.
+                    if size < 4:
+                        raise Exception("Chunk too small")
+                    if chunk_type == _UNCOMPRESSED_CHUNK and size - 4 > _CHUNK_MAX:
+                        raise Exception("Uncompressed chunk too large")
                 if buf_len - pos < 4 + size:
                     return bytes(output)
                 data_start = pos + 4
@@ -241,7 +253,7 @@ cdef class Decompressor:
                 if chunk_type == _COMPRESSED_CHUNK:
                     out_size_before = PyByteArray_GET_SIZE(output)
                     added = _uncompress_append(
-                        buf_ptr, <size_t>data_len, output)
+                        buf_ptr, <size_t>data_len, output, <size_t>_CHUNK_MAX)
                     out_ptr = PyByteArray_AS_STRING(output) + out_size_before
                     if masked_crc32c_buf(out_ptr, <size_t>added) != stream_crc:
                         raise Exception("crc mismatch")
