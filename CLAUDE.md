@@ -88,9 +88,15 @@ constants are *declared* in `framing.pxd` and *defined again* in `framing.pyx`
 This code was deliberately optimized (see commit "Lots of performance
 improvements"); the awkward-looking patterns are load-bearing:
 
-- Output is built by appending into a `bytearray` via `PyByteArray_Resize` and
-  writing through a raw `char*`, rather than concatenating `bytes`. Helpers in
-  `core.pxd` ending in `_append` do this and return the number of bytes added.
+- Compressors build output by appending into a `bytearray` via
+  `PyByteArray_Resize` and writing through a raw `char*`, rather than
+  concatenating `bytes`. Helpers in `core.pxd` ending in `_append` return the
+  number of bytes added.
+- Stream decompressors build output in `core._Output`, which writes straight into
+  the `bytes` object that is returned, so large results are not copied at the
+  end. `reserve` invalidates earlier pointers into it. They set `expected` first
+  from the sizes declared in the input; without that, growing and trimming large
+  outputs costs more in page faults than the copy did.
 - **A `PyByteArray_Resize` invalidates every `PyByteArray_AS_STRING` pointer
   into that object.** Re-fetch the pointer after any resize of the buffer it
   points into.

@@ -1,10 +1,18 @@
 # cython: profile=False
+cimport cython
 from cpython.buffer cimport (
     PyBUF_SIMPLE,
     PyBuffer_Release,
     PyObject_GetBuffer,
 )
-from cpython.bytes cimport PyBytes_FromStringAndSize, PyBytes_AsString
+from cpython.bytes cimport (
+    PyBytes_AS_STRING,
+    PyBytes_AsString,
+    PyBytes_FromStringAndSize,
+    _PyBytes_Resize,
+)
+from cpython.object cimport PyObject
+from cpython.ref cimport Py_INCREF, Py_XDECREF
 from cpython.bytearray cimport (
     PyByteArray_AS_STRING,
     PyByteArray_GET_SIZE,
@@ -22,6 +30,71 @@ from pysnappy.framing cimport Compressor, Decompressor
 from pysnappy.framing cimport HadoopCompressor, HadoopDecompressor
 
 from pysnappy._errors import SnappyError
+
+
+cdef extern from "Python.h":
+    const Py_ssize_t PY_SSIZE_T_MAX
+
+
+@cython.final
+cdef class _Output:
+    """Decoded output, built directly in the bytes object that is returned.
+
+    `_obj` is a bytes object that nothing else references until `finish`, which
+    is what makes it legal to write to and resize. Freed on dealloc, so callers
+    need no cleanup when they raise.
+
+    Set `expected` to the total size, if known, before the first `reserve`. It
+    is only a hint, but getting it right matters: growing and trimming a large
+    object makes malloc return and re-fault its pages on every call, which costs
+    more than the copy this class avoids."""
+
+    def __cinit__(self):
+        self._obj = NULL
+        self._cap = 0
+        self.size = 0
+        self.expected = 0
+
+    def __dealloc__(self):
+        Py_XDECREF(self._obj)
+
+    cdef char* reserve(self, Py_ssize_t n) except NULL:
+        """Make room for `n` more bytes and return where they go. The caller
+        adds what it wrote to `size`. Invalidates earlier pointers."""
+        cdef Py_ssize_t need
+        cdef Py_ssize_t cap
+        cdef object fresh
+        if n < 0 or n > PY_SSIZE_T_MAX - self.size:
+            raise MemoryError()
+        need = self.size + n
+        if self._obj == NULL:
+            cap = max(need, self.expected, 1)
+            fresh = PyBytes_FromStringAndSize(NULL, cap)
+            Py_INCREF(fresh)
+            self._obj = <PyObject*>fresh
+            self._cap = cap
+        elif need > self._cap:
+            cap = self._cap
+            cap = cap + (cap >> 1) if cap <= PY_SSIZE_T_MAX // 2 else need
+            if cap < need:
+                cap = need
+            # On failure this frees the object and sets _obj to NULL.
+            _PyBytes_Resize(&self._obj, cap)
+            self._cap = cap
+        return PyBytes_AS_STRING(<object>self._obj) + self.size
+
+    cdef bytes finish(self):
+        """Return the output. The object must not be used afterwards."""
+        cdef bytes result
+        if self.size == 0:
+            return b""
+        if self.size != self._cap:
+            _PyBytes_Resize(&self._obj, self.size)
+            self._cap = self.size
+        result = <bytes>self._obj
+        Py_XDECREF(self._obj)
+        self._obj = NULL
+        return result
 
 
 cdef size_t _raw_compress(
@@ -49,6 +122,20 @@ cdef void _raw_uncompress(
 
 cdef size_t _max_compressed_len(size_t n) nogil:
     return snappy_max_compressed_length(n)
+
+
+cdef Py_ssize_t _plausible_uncompressed_len(
+    const char* src, size_t n
+) noexcept nogil:
+    """The uncompressed size `src` declares, or -1 if it is corrupt.
+
+    For sizing buffers ahead of decoding, so a size that `n` bytes could not
+    really produce counts as corrupt: Snappy's densest element is a 3-byte copy
+    that yields 64 bytes."""
+    cdef size_t length
+    if snappy_uncompressed_length(src, n, &length) != 0 or length // 22 > n:
+        return -1
+    return <Py_ssize_t>length
 
 
 cdef bytes _compress_buf(const char* src, size_t n):
@@ -86,7 +173,7 @@ cdef Py_ssize_t _compress_append(
 
 
 cdef Py_ssize_t _uncompress_append(
-    const char* src, size_t n, bytearray dst, size_t max_len=0
+    const char* src, size_t n, _Output dst, size_t max_len=0
 ) except -1:
     """Snappy-uncompress `src` and append to `dst`. Returns bytes appended.
 
@@ -98,11 +185,8 @@ cdef Py_ssize_t _uncompress_append(
         raise SnappyError("Could not determine uncompressed length")
     if max_len and cap > max_len:
         raise SnappyError("Uncompressed chunk too large")
-    cdef Py_ssize_t old_size = PyByteArray_GET_SIZE(dst)
-    if PyByteArray_Resize(dst, old_size + <Py_ssize_t>cap) != 0:
-        raise MemoryError()
-    cdef char* dst_ptr = PyByteArray_AS_STRING(dst) + old_size
-    _raw_uncompress(src, n, dst_ptr, cap)
+    _raw_uncompress(src, n, dst.reserve(<Py_ssize_t>cap), cap)
+    dst.size += <Py_ssize_t>cap
     return <Py_ssize_t>cap
 
 
